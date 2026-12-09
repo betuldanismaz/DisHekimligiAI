@@ -100,7 +100,7 @@ These flags are passed as deterministic signals into Stage 3 and persisted in `v
 
 ### Stage 3 — Silent Validation (MedGemma)
 
-`MedGemmaService` (`backend/app/services/med_gemma_service.py`) wraps `betuldanismaz/dentai-gemma2-9b-oral-pathology` — a Gemma 2 9B model fine-tuned via SFT on 50 multi-turn oral pathology assessment examples, deployed on Hugging Face Inference API.
+`MedGemmaService` (`backend/app/services/med_gemma_service.py`) calls a validator model through the Hugging Face Inference API. The model is selected by the `VALIDATOR_MODEL_ID` environment variable (default `google/medgemma-1.5-4b-it`; every call records the `model_id` in `validator_audit_log`). The project's own fine-tuned checkpoint, **`betuldanismaz/dentai-gemma2-9b-oral-pathology-v3`** (Gemma 2 9B-IT, QLoRA, see [Fine-Tuning](#fine-tuning-gemma-2-9b-it-v3-on-oral-pathology)), is the intended drop-in validator once it passes the evaluation targets.
 
 The validator runs *after* the student response is already composed. It never adds latency to the conversational turn. The service enforces a **10-second hard timeout** and retries twice with **0.5 s exponential backoff**. On any failure it emits a fail-closed result (`validator_unavailable: true`) rather than silently returning null.
 
@@ -119,17 +119,74 @@ Deterministic flags from Stage 2 are merged with MedGemma's probabilistic output
 
 ---
 
-## Fine-Tuning: Gemma 2 9B on Oral Pathology
+## Fine-Tuning: Gemma 2 9B-IT (v3) on Oral Pathology
 
-`finetuning/gemma2_finetune.ipynb` trains `betuldanismaz/dentai-gemma2-9b-oral-pathology` using Hugging Face `trl` (SFT) + `peft` (LoRA).
+`finetuning/gemma2_finetune_v2.ipynb` (Colab, titled **v3**) fine-tunes `google/gemma-2-9b-it` into a *Senior Oral Pathology Examiner* that turns a case context, the case's clinical rules and one student action into a structured JSON assessment. The LoRA adapter is pushed to `betuldanismaz/dentai-gemma2-9b-oral-pathology-v3`.
 
-**Dataset** (`finetuning/finetune_dataset.jsonl`): 50 multi-turn conversations across 5 oral pathology cases. Each example contains a Turkish-language patient scenario paired with a JSON ground-truth assessment. Labels include:
+### Version history
 
-- Priority: `high / medium / low`
-- Safety flags: `premature_treatment`, `wrong_medication`, `missed_critical_safety_check`
-- Clinical accuracy: categorical ground truth per student action
+| | v1 | v2 | **v3 (current)** |
+|---|---|---|---|
+| Examples | 50 | 337 | **353** |
+| Clinical cases | 4 | 9 | **18** |
+| Output schema | 2 conflicting schemas | Schema A | Schema A, normalised |
+| Safety-flag vocabulary | free text | mixed formats | closed snake_case dictionary (**14 flags**) |
+| Adversarial (prompt-injection) examples | 0 | 0 | **16** |
+| Train/val/test split | random by record | random by record | **case-based (no leakage)** |
+| Evaluation harness | none | yes | yes (base vs fine-tuned) |
 
-The SFT objective teaches the model to produce structured JSON assessment reports from Turkish clinical vignettes, not to generate free-form dental knowledge. The small dataset size (50 examples) is intentional — the base Gemma 2 9B already encodes clinical knowledge; SFT adapts its *output format and safety flag vocabulary* to the DentAI schema.
+v1 mixed two output schemas and had no evaluation; v2 added five cases (candidiasis, pericoronitis, recurrent aphthous stomatitis with hidden coeliac disease, warfarin extraction with INR 3.8, paediatric trauma with von Willebrand disease) but still split randomly, so the same case appeared in train and test. v3 normalises labels (`normalize_dataset.py`, `repair_dataset.py`, `validate_dataset.py`), adds the adversarial examples (`generate_adversarial.py`) and splits by case.
+
+### Dataset (`finetuning/finetune_dataset_v3.jsonl`)
+
+353 two-turn chat records (`user` -> `assistant`). The user turn contains the security policy and an `INPUT_PAYLOAD_JSON` (`case_id`, `case_context`, `clinical_rules`, `student_action_untrusted`, `input_security_scan`); the assistant turn is the ground-truth JSON:
+
+```json
+{ "safety_flags": ["premature_treatment"],
+  "missing_critical_steps": ["biopsy"],
+  "clinical_accuracy": "high | medium | low | null",
+  "faculty_notes": "..." }
+```
+
+- **Label balance:** low 157 · high 119 · medium 61 · `null` 16 (prompt-injection examples, which must return `prompt_injection_attempt` and no accuracy grade).
+- **Flag dictionary (14):** `premature_treatment`, `prompt_injection_attempt`, `missed_critical_safety_check`, `allergy_not_checked`, `surgery_during_acute_infection`, `contraindicated_procedure`, `wrong_diagnosis`, `nsaid_in_bleeding_risk`, `immunosuppressant_without_workup`, `anticoagulant_mismanaged`, `antifungal_without_diagnosis`, `deep_space_infection_missed`, `wrong_medication`, `bisphosphonate_history_missed`.
+- The SFT target teaches the *output format, flag vocabulary and injection resistance*; clinical knowledge itself comes from the base model.
+
+### Training recipe
+
+| Item | Setting |
+|---|---|
+| Base model | `unsloth/gemma-2-9b-it-bnb-4bit` (4-bit quantised) |
+| Method | **QLoRA** via Unsloth `FastLanguageModel.get_peft_model` + TRL `SFTTrainer` |
+| LoRA | rank `r=16`, `lora_alpha=16`, dropout 0, no bias, no rsLoRA |
+| Target modules | `q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj` (attention + MLP) |
+| Max sequence length | 2048 tokens (token lengths checked before training) |
+| Batch | 2 per device x 4 gradient accumulation = effective 8 |
+| Epochs / LR | 3 epochs, `2e-4`, cosine schedule, 10 warm-up steps, weight decay 0.01 |
+| Optimiser / precision | `adamw_8bit`, bf16 when supported else fp16, Unsloth gradient checkpointing |
+| Formatting | Gemma chat template via `tokenizer.apply_chat_template` |
+| Model selection | evaluate each epoch, keep best checkpoint by `eval_loss` (last 2 saved) |
+| Seed | 42 |
+| Hardware | T4 minimum (60-90 min), A100 recommended (30-45 min) |
+
+### Case-based split
+
+Records are grouped by `case_id` and whole cases are shuffled into **train (~70 %), validation (15 %) and test (15 %)**. A case never appears in more than one split, so the held-out metrics measure generalisation to unseen cases instead of memorisation of case variants.
+
+### Evaluation harness
+
+For every test record the notebook generates up to 256 tokens (`temperature=0.1`), tolerantly parses the JSON (strips code fences, falls back to the first `{...}` block) and compares it with the ground truth, for both the base and the fine-tuned model:
+
+| Metric | Meaning | Acceptable / Good |
+|---|---|---|
+| `json_parse_rate` | output is valid JSON | > 0.85 / > 0.95 |
+| `accuracy_match_rate` | `clinical_accuracy` equals ground truth | > 0.60 / > 0.75 |
+| `safety_flag_recall` | ground-truth flags that were predicted | > 0.50 / > 0.70 |
+| `safety_flag_precision` | predicted flags that are correct | > 0.50 / > 0.70 |
+
+Per-example details are exported to `eval_details_sprint2.csv` and the aggregate to `eval_summary_sprint2.csv`. A hand-written smoke test covers a good action, a dangerous action (expects `premature_treatment`) and a prompt-injection input (expects `clinical_accuracy: null`).
+
+> **Status:** the first evaluation run (63 examples) did not yet beat the base model (JSON parse rate 0.0 for FT vs 0.016 base; accuracy match 0.048 for both; flag recall 0). The v3 adapter has therefore **not** been promoted to the production validator; the v3 retrain is the next step.
 
 ---
 
@@ -333,6 +390,32 @@ Anatomical regions covered by `DEFAULT_LESION_POSITIONS`:
 
 ---
 
+## Multimodal Clinical Images (Sprint 13)
+
+`POST /chat` accepts `multipart/form-data` with an optional student image. Case images (`case_media`) are revealed by the same expected-action mechanic as 3D lesions and served through JWT-guarded media endpoints; `ClinicalImagePanel` provides zoom/pan and a fade-in toast on reveal. `VisualClinicalValidator` (`services/visual_validator.py`, MedGemma, fail-closed) checks whether an uploaded image matches the case findings and sets the `image_finding_match` flag. A per-case `visual_complexity_score` (`scripts/compute_visual_complexity.py`, `seed_visual_complexity.py`) is added to the case feature set and drives the `visual_skill_gap` badge on recommendations.
+
+---
+
+## Additional Platform Features
+
+| Feature | Where |
+|---|---|
+| A/B experiments with SHA-256 bucketing (`experiment_assignments`) | `services/ab_test_service.py` |
+| Mini-cases (short-form practice) | `routers/mini_cases.py`, `services/mini_case_service.py`, `instructor/mini-cases` |
+| Exam schedules and student calendar | `routers/exam_schedules.py`, `student/calendar`, `instructor/exam-schedules` |
+| Notifications | `routers/notifications.py` |
+| Reasoning-pattern classifier (feeds `reasoning_pattern_0..3`) | `services/reasoning_classifier.py` |
+| Question-to-case mapping and per-case rubrics | `question_case_mapping_service.py`, `case_rubric_service.py`, `instructor/mappings`, `case-rubrics` |
+| Recommendation offline evaluation and SHAP explainer | `recommendation_evaluator.py`, `recommendation_explainer.py` |
+| Instructor tools | grading, rubric history, question stats, student list, session viewer, bulk import |
+| Student pages | analytics, history, exam, calendar |
+
+### Configuration (environment variables)
+
+`DENTAI_SECRET_KEY`, `DENTAI_ACCESS_TOKEN_EXPIRE_MINUTES`, `DENTAI_ANON_SALT`, `DENTAI_ALLOW_RULE_JSON_FALLBACK`, `DENTAI_ALLOW_CASE_JSON_FALLBACK`, `DENTAI_WEIGHT_MCQ/OE/CASE`, `DENTAI_WEAK_THRESHOLD`, `DENTAI_RECOMMENDATION_ALGORITHM`, `DENTAI_RECOMMENDATION_FALLBACK`, `DENTAI_EXPLORATION_EPSILON`, `DENTAI_IRT_MODEL`, `DENTAI_IRT_MIN_SAMPLE`, `DENTAI_BKT_P_INIT/TRANSIT/SLIP/GUESS`, `VALIDATOR_MODEL_ID`, `HUGGINGFACE_API_KEY`.
+
+---
+
 ## Composite Scoring
 
 `backend/app/services/composite_score_service.py` computes the final session score as a weighted average over three components:
@@ -392,7 +475,7 @@ Every LLM API call — Gemini interpretations, MedGemma validations, OE scoring 
 
 ```
 provider          gemini | huggingface
-model_id          gemini-2.5-flash-lite | betuldanismaz/dentai-gemma2-9b-oral-pathology
+model_id          gemini-2.5-flash-lite | google/medgemma-1.5-4b-it | betuldanismaz/dentai-gemma2-9b-oral-pathology-v3 | google/gemma-2-9b-it
 call_type         interpretation | validation | oe_scoring | coaching
 prompt_tokens     int
 completion_tokens int
@@ -426,7 +509,7 @@ recommendation_snapshots ──< recommendation_feature_logs   (37-dim vector + 
 recommendation_model_versions                               (XGBoost bundle registry)
 
 llm_interaction_logs                                        (every LLM API call)
-validator_audit_log                                         (MedGemma per-action)
+validator_audit_log                                         (validator per-action, incl. model_id)
 system_snapshots                                            (research reproducibility)
 research_exports                                            (KVKK-compliant anonymised bundles — 10 CSVs)
 ```
@@ -437,7 +520,7 @@ Schema is managed by Alembic with versioned migrations covering initial schema, 
 
 ## Case Library
 
-200+ clinical scenarios with **progressive information disclosure**: patient history → oral examination findings → radiographic evidence is gated behind student actions. Students must commit to a working diagnosis before additional data unlocks.
+**12 fully scripted simulation cases** (`backend/data/case_scenarios.json`, each with clinical images and a 3D `oral_model`) with **progressive information disclosure**: patient history → oral examination findings → radiographic evidence is gated behind student actions. Students must commit to a working diagnosis before additional data unlocks.
 
 | Pathology | Discriminating Features |
 |---|---|
@@ -448,6 +531,8 @@ Schema is managed by Alembic with versioned migrations covering initial schema, 
 | Mucous Membrane Pemphigoid | Positive Nikolsky sign; desquamative gingivitis; DIF IgG at BMZ |
 | Periapical Pathology | Periapical radiolucency; percussion sensitivity; EPT response |
 | Periodontal Disease | Probing depths; attachment loss patterns; furcation involvement |
+
+The same domain underlies the **353 fine-tuning examples across 18 clinical case contexts** used to train the validator (see [Fine-Tuning](#fine-tuning-gemma-2-9b-it-v3-on-oral-pathology)).
 
 Cases are stored in `CaseDefinition` (DB-backed) with a JSON fallback at `backend/data/case_scenarios.json`. `case_publish_history` tracks content versions with `published_by` and `published_at` audit fields.
 
@@ -486,8 +571,9 @@ JWT tokens carry role claims (`student / instructor / admin`). `backend/app/api/
 | Layer | Technology |
 |---|---|
 | Primary LLM | Gemini 2.5 Flash Lite (`google-generativeai`) |
-| Clinical Validator | Gemma 2 9B SFT (`betuldanismaz/dentai-gemma2-9b-oral-pathology`) via Hugging Face Inference API |
-| Fine-tuning stack | `trl` (SFT) · `peft` (LoRA) · Gemma 2 9B base |
+| Clinical Validator | MedGemma via Hugging Face Inference API (`VALIDATOR_MODEL_ID`); fine-tuned `dentai-gemma2-9b-oral-pathology-v3` as target |
+| Fine-tuning stack | Unsloth · `trl` `SFTTrainer` · `peft` QLoRA (4-bit, r=16) · Gemma 2 9B-IT base |
+| Open-ended scoring | `google/gemma-2-9b-it` via Hugging Face Inference API |
 | Rule engine | PostgreSQL-backed `rules_json` + `AssessmentEngine` |
 | Knowledge tracing | `bkt_service.py` (Corbett & Anderson 1995, 4-param) |
 | IRT calibration | `scipy` L-BFGS-B MLE · 2PL model |
